@@ -18,6 +18,9 @@ class SupervisorState(TypedDict):
     # 이번 사이클에서 수집된 SqlPipeline 대기 작업 목록
     pending_sql_jobs: list[Any]
 
+    # 이번 사이클에서 수집된 SQL Tuning 전용 대기 작업 목록 (STATUS=PASS 건)
+    pending_tuning_jobs: list[Any]
+
     # SqlPipeline 마지막 폴링 시각 (epoch seconds)
     last_sql_poll_at: float
 

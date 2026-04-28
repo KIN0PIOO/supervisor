@@ -1,5 +1,6 @@
 """NEXT_SQL_INFO ?? ??/?? ?? repository."""
 
+from agents.sql_pipeline.core.logger import logger
 from agents.sql_pipeline.domain.models import SqlInfoJob
 from agents.sql_pipeline.services.db_runtime import get_connection, get_result_table, split_table_owner_and_name
 
@@ -161,12 +162,77 @@ def get_pending_jobs() -> list[SqlInfoJob]:
     """
 
     jobs: list[SqlInfoJob] = []
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(query)
-        for row in cursor.fetchall():
-            jobs.append(_row_to_sql_info_job(row))
+    try:
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query)
+            for row in cursor.fetchall():
+                jobs.append(_row_to_sql_info_job(row))
+    except Exception as e:
+        logger.error(f"[Repo] SqlPipeline 대기 작업 조회 중 오류: {e}")
     return jobs
+
+def get_tuning_jobs() -> list:
+    """STATUS='PASS' 이고 TUNED_SQL 이 아직 없는 튜닝 대상을 조회합니다."""
+    from agents.sql_pipeline.services.db_runtime import get_connection
+    import os
+    
+    table = get_result_table()
+    # 튜닝 룰 검색에 필요한 컬럼 포함
+    query = f"""
+        SELECT ROWIDTOCHAR(ROWID) AS RID,
+               TAG_KIND, SPACE_NM, SQL_ID, FR_SQL_TEXT, TO_SQL_TEXT,
+               BIND_SET, STATUS, TUNED_SQL, TUNED_TEST
+        FROM {table}
+        WHERE UPPER(TRIM(STATUS)) = 'PASS'
+          AND (TUNED_SQL IS NULL OR TUNED_TEST IS NULL)
+        ORDER BY UPD_TS NULLS FIRST
+    """
+
+    jobs = []
+    try:
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            if rows:
+                logger.info(f"[Repo] 튜닝 대상 {len(rows)}건 발견! (Status=PASS)")
+
+            from agents.sql_pipeline.domain.models import SqlInfoJob
+            for r in rows:
+                jobs.append(SqlInfoJob(
+                    row_id=r[0],
+                    tag_kind=r[1],
+                    space_nm=r[2],
+                    sql_id=r[3],
+                    fr_sql_text=r[4],
+                    to_sql_text=r[5],
+                    bind_set=r[6],
+                    status=r[7]
+                ))
+    except Exception as e:
+        logger.error(f"[Repo] 튜닝 대상 조회 중 오류: {e}")
+    return jobs
+
+def update_tuning_error(row_id: str, error_msg: str) -> None:
+    """튜닝 중 발생한 에러를 LOG 컬럼에 기록합니다."""
+    from agents.sql_pipeline.services.db_runtime import get_connection
+    import os
+    
+    table = os.getenv("RESULT_TABLE", "NEXT_SQL_INFO")
+    query = f"""
+        UPDATE {table}
+        SET LOG = SUBSTR(NVL(LOG, '') || CHR(10) || '[TUNING_ERROR] ' || :err, 1, 4000),
+            UPD_TS = SYSDATE
+        WHERE ROWID = CHARTOROWID(:rid)
+    """
+    try:
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, {"err": error_msg, "rid": row_id})
+            conn.commit()
+    except Exception as e:
+        logger.error(f"[Repo] 튜닝 에러 기록 중 오류: {e}")
 
 
 def increment_batch_count(row_id: str) -> None:

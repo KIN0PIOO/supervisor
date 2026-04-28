@@ -133,8 +133,10 @@ def generate_sqls(NEXT_SQL_INFO, last_error=None, last_sql=None, source_ddl=None
     2. **데이터 타입 정합성**:
        - 숫자(`NUMBER`)와 문자열(`VARCHAR2`)을 비교할 때는 반드시 명시적 타입 변환(`TO_NUMBER`, `TO_DATE`)을 사용하십시오.
 
-    3. **Oracle 11.2 XE 환경 제약**:
-       - 12c 이상 전용 기능(LATERAL, STANDARD_HASH, FETCH FIRST 등)은 절대 사용하지 마십시오.
+    3. **Oracle 11.2 XE 환경 제약 (필수)**:
+       - **[식별자 30자 제한]** 모든 Alias(별칭)는 반드시 **30바이트(30자) 이내**여야 합니다. (ORA-00972 방지!)
+       - 별칭 사용 시 반드시 `S`, `T` 같이 3자 이내로 짧게 요약하십시오.
+       - 12c 이상 전용 기능(LATERAL, FETCH FIRST 등) 사용 금지.
 
 {ddl_info_block}
     [매핑 규칙]
@@ -145,12 +147,13 @@ def generate_sqls(NEXT_SQL_INFO, last_error=None, last_sql=None, source_ddl=None
 
     [상세 요구사항]
     1. migration_sql:
-       - 'INSERT INTO {to_table} (컬럼...) SELECT (표현식...) FROM {from_table}' 형식을 따르십시오.
+       - 'INSERT INTO {to_table} (컬럼...) SELECT (표현식...) FROM {from_table} S' 형식을 따르십시오.
+       - 별칭(Alias) 사용 시 반드시 3-5자 내외로 매우 짧게 요약하십시오.
 
 {verification_instruction}
 
     3. 공통:
-       - 출력은 반드시 JSON 형태여야 하며, SQL 내부에 불필요한 주석을 넣지 마십시오.
+       - 출력은 반드시 JSON 형태({{"migration_sql": "...", "verification_sql": "..."}})여야 하며, SQL 내부에 불필요한 주석을 넣지 마십시오.
     """
 
     if NEXT_SQL_INFO.correct_sql:
@@ -195,7 +198,9 @@ def generate_sqls(NEXT_SQL_INFO, last_error=None, last_sql=None, source_ddl=None
 
         def merge_list(val):
             if isinstance(val, list):
-                return "\n/\n".join(val)
+                # 리스트 요소가 문자열이 아닌 경우(예: dict) 문자열로 변환하여 join
+                str_list = [str(x) if not isinstance(x, dict) else (x.get("sql") or str(x)) for x in val]
+                return "\n/\n".join(str_list)
             return val
 
         logger.info(f"[LLM] SQL 생성 완료 (Model: {model_name})")

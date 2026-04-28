@@ -35,8 +35,8 @@ from langgraph.types import Send
 from agents.supervisor.state import SupervisorState
 
 # ── 폴링 주기 상수 (원본 시스템 그대로 유지) ──────────────────────────────
-DM_POLL_INTERVAL_SEC  = 10   # DataMigration: 10초
-SQL_POLL_INTERVAL_SEC = 60   # SqlPipeline  : 1분
+DM_POLL_INTERVAL_SEC  = 5    # DataMigration: 5초
+SQL_POLL_INTERVAL_SEC = 5    # SqlPipeline  : 5초
 
 # ── 종료 신호 (signal handler → wait_node 감지) ─────────────────────────
 _stop_event = threading.Event()
@@ -49,10 +49,12 @@ def request_stop() -> None:
 def build_supervisor_graph(
     get_migration_jobs,     # () -> list[MappingRule]
     get_sql_jobs,           # () -> list[SqlInfoJob]
+    get_tuning_jobs,        # () -> list[SqlInfoJob]
     mig_increment_batch,    # (map_id: int) -> None
     mig_process_job,        # (job: MappingRule) -> None
     sql_increment_batch,    # (row_id: str) -> None
     sql_process_job,        # (job: SqlInfoJob) -> None
+    tune_process_job,       # (job: SqlInfoJob) -> None
     logger,
 ):
     # ── 노드 정의 ──────────────────────────────────────────────────────────
@@ -77,27 +79,34 @@ def build_supervisor_graph(
         except Exception as exc:
             logger.error(f"[Supervisor] DataMigration 폴링 오류: {exc}")
 
-        # ② SqlPipeline 작업 폴링 (60초마다)
+        # ② SQL 변환 및 튜닝 작업 폴링 (60초마다)
         sql_jobs = []
+        tuning_jobs = []
         if poll_sql:
             try:
                 sql_jobs = get_sql_jobs()
+                tuning_jobs = get_tuning_jobs()
             except Exception as exc:
-                logger.error(f"[Supervisor] SqlPipeline 폴링 오류: {exc}")
+                logger.error(f"[Supervisor] SQL/Tuning 폴링 오류: {exc}")
 
         if mig_jobs:
             logger.info(f"[Supervisor] DataMigration 대기 작업: {len(mig_jobs)}건")
-        if sql_jobs:
-            logger.info(f"[Supervisor] SqlPipeline 대기 작업: {len(sql_jobs)}건")
-        if not mig_jobs and not sql_jobs:
+        if poll_sql:
+            if sql_jobs:
+                logger.info(f"[Supervisor] SqlConversion 대기 작업: {len(sql_jobs)}건")
+            if tuning_jobs:
+                logger.info(f"[Supervisor] SqlTuning 대기 작업: {len(tuning_jobs)}건")
+        
+        if not mig_jobs and not sql_jobs and not tuning_jobs:
             logger.info("[Supervisor] 대기 중인 작업 없음")
 
         return {
             "pending_mig_jobs":  mig_jobs,
             "pending_sql_jobs":  sql_jobs,
+            "pending_tuning_jobs": tuning_jobs,
             "last_sql_poll_at":  now if poll_sql else last_sql,
             "stop_requested":    False,
-            "agent_outcomes":    [],  # 새 사이클 시작 시 결과 목록 초기화
+            "agent_outcomes":    [],
         }
 
     def data_migration_agent(state: dict) -> dict:
@@ -115,18 +124,30 @@ def build_supervisor_graph(
         
         return {"agent_outcomes": [f"mig_{job.map_id}_success"]}
 
-    def sql_pipeline_agent(state: dict) -> dict:
-        """SqlPipeline 작업 하나를 처리하는 에이전트 노드."""
+    def sql_conversion_agent(state: dict) -> dict:
+        """MyBatis SQL 을 To-be SQL 로 변환하고 검증하는 에이전트 노드."""
         job = state["job"]
-        logger.info(f"[SqlPipelineAgent] {job.space_nm}.{job.sql_id} 처리 시작")
+        logger.info(f"[SqlConversionAgent] {job.space_nm}.{job.sql_id} 처리 시작")
         try:
             sql_increment_batch(job.row_id)
             sql_process_job(job)
         except Exception as exc:
-            logger.error(f"[SqlPipelineAgent] {job.space_nm}.{job.sql_id} 오류: {exc}")
+            logger.error(f"[SqlConversionAgent] {job.space_nm}.{job.sql_id} 오류: {exc}")
             return {"agent_outcomes": [f"sql_{job.sql_id}_fail"]}
             
         return {"agent_outcomes": [f"sql_{job.sql_id}_success"]}
+
+    def sql_tuning_agent(state: dict) -> dict:
+        """검증 완료된 To-be SQL 을 튜닝하고 최종 검증하는 에이전트 노드."""
+        job = state["job"]
+        logger.info(f"[SqlTuningAgent] {job.space_nm}.{job.sql_id} 튜닝 시작")
+        try:
+            tune_process_job(job)
+        except Exception as exc:
+            logger.error(f"[SqlTuningAgent] {job.space_nm}.{job.sql_id} 오류: {exc}")
+            return {"agent_outcomes": [f"tune_{job.sql_id}_fail"]}
+            
+        return {"agent_outcomes": [f"tune_{job.sql_id}_success"]}
 
     def wait_node(state: SupervisorState) -> dict:
         """폴링 주기만큼 대기합니다."""
@@ -150,21 +171,23 @@ def build_supervisor_graph(
 
         mig_jobs = state.get("pending_mig_jobs", [])
         sql_jobs = state.get("pending_sql_jobs", [])
+        tuning_jobs = state.get("pending_tuning_jobs", [])
 
-        if not mig_jobs and not sql_jobs:
+        if not mig_jobs and not sql_jobs and not tuning_jobs:
             return "wait"
 
-        # 작업이 있으면 Send 리스트를 반환하여 병렬 실행 (Fan-out)
         sends = []
         for job in mig_jobs:
             sends.append(Send("data_migration_agent", {"job": job}))
         for job in sql_jobs:
-            sends.append(Send("sql_pipeline_agent", {"job": job}))
+            sends.append(Send("sql_conversion_agent", {"job": job}))
+        for job in tuning_jobs:
+            sends.append(Send("sql_tuning_agent", {"job": job}))
 
         return sends
 
     def route_after_agent(state: dict) -> Literal["wait"]:
-        """에이전트 노드(tool)가 완료된 후 wait 노드로 집결합니다."""
+        """에이전트 노드가 완료된 후 wait 노드로 집결합니다."""
         return "wait"
 
     def route_after_wait(
@@ -180,29 +203,28 @@ def build_supervisor_graph(
 
     workflow.add_node("supervisor",           supervisor_node)
     workflow.add_node("data_migration_agent", data_migration_agent)
-    workflow.add_node("sql_pipeline_agent",   sql_pipeline_agent)
+    workflow.add_node("sql_conversion_agent", sql_conversion_agent)
+    workflow.add_node("sql_tuning_agent",     sql_tuning_agent)
     workflow.add_node("wait",                 wait_node)
 
     workflow.set_entry_point("supervisor")
 
-    # supervisor 에서 직접 Send(에이전트 호출) 또는 wait 로 보냄
-    # 이때 path map 에 에이전트 노드들을 명시해야 reachable 에러가 안 납니다.
     workflow.add_conditional_edges(
         "supervisor",
         route_after_supervisor,
         {
             "data_migration_agent": "data_migration_agent",
-            "sql_pipeline_agent":   "sql_pipeline_agent",
+            "sql_conversion_agent": "sql_conversion_agent",
+            "sql_tuning_agent":     "sql_tuning_agent",
             "wait":                 "wait",
             END:                    END
         }
     )
 
-    # 에이전트 노드들이 완료되면 모두 wait 노드로 모임 (Fan-in)
     workflow.add_conditional_edges("data_migration_agent", route_after_agent, {"wait": "wait"})
-    workflow.add_conditional_edges("sql_pipeline_agent",   route_after_agent, {"wait": "wait"})
+    workflow.add_conditional_edges("sql_conversion_agent", route_after_agent, {"wait": "wait"})
+    workflow.add_conditional_edges("sql_tuning_agent",     route_after_agent, {"wait": "wait"})
 
-    # wait → supervisor(루프) / END(stop)
     workflow.add_conditional_edges(
         "wait",
         route_after_wait,
